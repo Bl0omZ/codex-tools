@@ -2,6 +2,10 @@
 
 ### Unreleased
 
+- v2.6.1
+  1. 剥掉 Codex 0.148 发给 GPT-5.6 的 `prompt_cache_retention` / `prompt_cache_options`，避免 ChatGPT Codex 后端返回 `invalid_parameter`
+  2. 在 Responses 归一化、WebSocket 首帧和最终出站前各清一次，防止转换后把字段带回去
+
 - v2.6.0
 
 #### English

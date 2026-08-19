@@ -206,7 +206,11 @@ const RESPONSE_MODEL_NORMALIZATIONS: &[(&str, &str)] = &[
     ("gpt5.4", "gpt-5.4"),
     ("gpt-5-4", "gpt-5.4"),
 ];
-const UNSUPPORTED_RESPONSES_REQUEST_FIELDS: &[&str] = &["metadata", "prompt_cache_retention"];
+const UNSUPPORTED_RESPONSES_REQUEST_FIELDS: &[&str] = &[
+    "metadata",
+    "prompt_cache_retention",
+    "prompt_cache_options",
+];
 const API_PROXY_USAGE_FILE_NAME: &str = "api-proxy-usage.json";
 const API_PROXY_USAGE_DATABASE_FILE_NAME: &str = "api-proxy-usage.sqlite3";
 const API_PROXY_USAGE_LEGACY_MIGRATION_KEY: &str = "legacy-json-v1";
@@ -2960,6 +2964,7 @@ fn convert_openai_chat_request_to_codex(request: &Value) -> Result<(Value, bool)
     );
 
     normalize_responses_lite_payload(&mut root)?;
+    strip_unsupported_codex_upstream_fields(&mut root);
 
     Ok((Value::Object(root), downstream_stream))
 }
@@ -3044,12 +3049,11 @@ fn normalize_openai_responses_request(mut request: Value) -> Result<(Value, bool
         }
     }
 
-    // Cursor may attach OpenAI-compatible fields that Codex upstream rejects.
-    for key in UNSUPPORTED_RESPONSES_REQUEST_FIELDS {
-        object.remove(*key);
-    }
+    // Cursor / Codex 0.148 会带上公开 Responses 字段；ChatGPT Codex 后端会拒。
+    strip_unsupported_codex_upstream_fields(object);
 
     normalize_responses_lite_payload(object)?;
+    strip_unsupported_codex_upstream_fields(object);
 
     Ok((request, downstream_stream))
 }
@@ -4182,12 +4186,28 @@ fn prepare_responses_lite_images(value: &mut Value) {
     }
 }
 
+fn strip_unsupported_codex_upstream_fields(object: &mut Map<String, Value>) {
+    for key in UNSUPPORTED_RESPONSES_REQUEST_FIELDS {
+        object.remove(*key);
+    }
+    if let Some(metadata) = object
+        .get_mut("client_metadata")
+        .and_then(Value::as_object_mut)
+    {
+        for key in UNSUPPORTED_RESPONSES_REQUEST_FIELDS {
+            metadata.remove(*key);
+        }
+    }
+}
+
 fn payload_for_upstream(payload: &Value) -> Value {
     let mut payload = payload.clone();
     if let Some(object) = payload.as_object_mut() {
         if object.get("service_tier").and_then(Value::as_str) == Some("default") {
             object.remove("service_tier");
         }
+        // 最终出站再剥一次，避免 compact / lite / WebSocket 转换后把字段带回去。
+        strip_unsupported_codex_upstream_fields(object);
     }
     payload
 }
@@ -4228,6 +4248,7 @@ fn websocket_response_create_payload(payload: &Value, turn_state: Option<&str>) 
                 }
             }
         }
+        strip_unsupported_codex_upstream_fields(object);
     }
     payload
 }
@@ -9543,6 +9564,7 @@ mod tests {
     use super::normalize_codex_compact_reasoning_effort;
     use super::normalize_openai_compact_request;
     use super::normalize_openai_responses_request;
+    use super::payload_for_upstream;
     use super::normalize_responses_websocket_create;
     use super::now_unix_seconds;
     use super::order_proxy_candidates_for_request;
@@ -11668,6 +11690,54 @@ mod tests {
 
         assert!(payload.get("metadata").is_none());
         assert!(payload.get("prompt_cache_retention").is_none());
+        assert!(payload.get("prompt_cache_options").is_none());
+    }
+
+    #[test]
+    fn strips_codex_148_prompt_cache_fields_from_gpt56_requests() {
+        let request = json!({
+            "model": "gpt-5.6-sol",
+            "input": "hello",
+            "prompt_cache_retention": "24h",
+            "prompt_cache_options": {
+                "mode": "explicit",
+                "ttl": "30m"
+            },
+            "client_metadata": {
+                "prompt_cache_retention": "24h",
+                "x-codex-turn-state": "keep-me"
+            }
+        });
+
+        let (payload, _) =
+            normalize_openai_responses_request(request).expect("request should normalize");
+        let upstream = payload_for_upstream(&payload);
+
+        assert!(upstream.get("prompt_cache_retention").is_none());
+        assert!(upstream.get("prompt_cache_options").is_none());
+        assert_eq!(
+            upstream
+                .pointer("/client_metadata/x-codex-turn-state")
+                .and_then(Value::as_str),
+            Some("keep-me")
+        );
+        assert!(upstream
+            .pointer("/client_metadata/prompt_cache_retention")
+            .is_none());
+    }
+
+    #[test]
+    fn payload_for_upstream_strips_reintroduced_prompt_cache_fields() {
+        let payload = json!({
+            "model": "gpt-5.6-sol",
+            "input": "hello",
+            "prompt_cache_retention": "24h",
+            "prompt_cache_options": { "ttl": "30m" }
+        });
+
+        let upstream = payload_for_upstream(&payload);
+        assert!(upstream.get("prompt_cache_retention").is_none());
+        assert!(upstream.get("prompt_cache_options").is_none());
     }
 
     #[test]
